@@ -1,15 +1,30 @@
 {
  "schema": 1,
- "generatedAt": "2026-12-18T11:13:04+09:00",
+ "generatedAt": "2026-12-18T16:01:09+09:00",
  "court": {
-  "count": 4347,
+  "count": 7467,
+  "groups": 6396,
   "source": "법원경매정보 매각공고",
-  "error": null
+  "error": null,
+  "notices": 88,
+  "details": 42,
+  "detailFailures": 0,
+  "detailRich": 124,
+  "detailRequested": 180
  },
  "onbid": {
   "count": 500,
+  "groups": 223,
   "source": "온비드 공매",
-  "error": null
+  "error": null,
+  "pages": 5,
+  "total": 14336
+ },
+ "molit": {
+  "applied": 0,
+  "requests": 0,
+  "skipped": "MOLIT_SERVICE_KEY 없음",
+  "errors": 0
  },
  "files": {
   "court": "court-auctions.json",

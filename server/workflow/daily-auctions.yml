@@ -34,6 +34,7 @@ jobs:
       - name: 물건 수집 (저속 · 차단되면 부분 결과만 남김)
         env:
           ONBID_SERVICE_KEY: ${{ secrets.ONBID_SERVICE_KEY }}
+          MOLIT_SERVICE_KEY: ${{ secrets.MOLIT_SERVICE_KEY }}
         run: |
           MONTH=$(TZ=Asia/Seoul date +%Y%m)
           node server/fetch-auctions.mjs \
@@ -43,7 +44,9 @@ jobs:
             --max-notices 2 \
             --delay 2500 \
             --onbid-realty-pages 4 \
-            --onbid-movable-pages 1
+            --onbid-movable-pages 1 \
+            --detail-limit 240 \
+            --detail-per-notice 3
         continue-on-error: true
 
       - name: 결과 커밋

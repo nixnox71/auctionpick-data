@@ -20,9 +20,13 @@
  *
  * 환경변수
  *  ONBID_SERVICE_KEY   공공데이터포털 일반인증키(디코딩 값). 없으면 온비드는 건너뛴다.
+ *  MOLIT_SERVICE_KEY   국토교통부 실거래가 Open API 인증키(디코딩 값). 있으면 전유면적 기준
+ *                      최근 실거래 평균을 estimatedMarketWon 으로 붙인다. 없어도 그대로 동작한다.
  *
  * 옵션
  *  --out <dir>        결과 폴더(기본 ./data)
+ *  --detail-limit <n> 법원경매 물건 상세(물건명세서·기일내역·배당요구종기·대지권)까지
+ *                     받아 올 물건 수(기본 0). 한 건마다 요청이 하나씩 늘어 느리다.
  *  --courts <codes>   쉼표로 구분한 법원 코드(기본: 서울 5개 법원)
  *  --months <list>    조회 월 YYYYMM(기본: 이번 달, 다음 달)
  *  --max-notices <n>  한 법원·달에서 상세까지 볼 공고 수(기본 12)
@@ -38,6 +42,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyMolitEstimates } from './molit.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -63,6 +68,8 @@ function parseArgs(argv) {
     debug: false,
     srchYmd: '',
     bidDvsCd: '000331',
+    detailLimit: 0,
+    detailPerNotice: 0,
   };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
@@ -85,6 +92,8 @@ function parseArgs(argv) {
       case '--debug': args.debug = true; break;
       case '--srch-ymd': args.srchYmd = next(); break;
       case '--bid-dvs': args.bidDvsCd = next(); break;
+      case '--detail-limit': args.detailLimit = Math.max(0, Number(next()) || 0); break;
+      case '--detail-per-notice': args.detailPerNotice = Math.max(0, Number(next()) || 0); break;
       default:
         if (key.startsWith('--')) throw new Error(`알 수 없는 옵션: ${key}`);
     }
@@ -270,17 +279,202 @@ export function addressHead(st) {
   return stripHtml(head.replace(/<br\s*\/?>/gi, ' ')).replace(/\s+/g, ' ').trim();
 }
 
+const STRUCTURE_WORDS = [
+  '철근콘크리트', '철골철근콘크리트', '철골', '스틸', '경량철골', '벽돌', '블록', '블럭', '조립식', '판넬', '패널',
+  '목조', '기와', '스라브', '슬라브', '석조', '콘크리트', 'ALC', 'alc', '짜맞춤', '샌드위치',
+];
+const LAND_WORDS = [
+  '대지', '임야', '답', '전', '잡종지', '공장용지', '과수원', '목장용지', '도로', '구거', '하천',
+  '주차장', '수도용지', '양어장', '묘지', '주택부지', '토지', '분묘', '잡종', '전답',
+];
+
+/** 숫자에 천단위 쉼표 — 면적 표기용. */
+export function formatNumber(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return '';
+  const fixed = Math.round(number * 100) / 100;
+  const [whole, frac] = String(fixed).split('.');
+  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return frac ? `${grouped}.${frac.replace(/0+$/, '').replace(/\.$/, '')}` : grouped;
+}
+
+/** `<br>` 를 줄바꿈으로 살린 뒤 [상세내역] 뒷부분을 줄 단위로 돌려준다. */
+function detailLinesAfter(st) {
+  const raw = String(st ?? '');
+  const split = raw.split(/\[상세내역\]/i);
+  const tail = split.length > 1 ? split.slice(1).join(' ') : '';
+  return tail
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+}
+
 /**
- * 상세내역의 면적 중 가장 큰 값 — 계단실·옥탑 같은 작은 면적이 먼저 나오므로
- * 목록에는 주된 면적 하나만 보여 준다.
+ * 법원경매 `st`(주소 + 상세내역)에서 **이 물건의 전유면적**과 구조·층별 내역을 뽑는다.
+ *
+ * 상세내역은 `철근콘크리트조 경사지붕 8층 지하1층 663.02㎡ 1층 330.46㎡ … 8층 191.82㎡` 처럼
+ * **건물 전체의 층별 면적**을 먼저 늘어놓고, 마지막에 이 물건의 **전유면적**(`철근콘크리트조 144.09㎡`)을
+ * 따로 적는다. 예전 `areaOf` 는 이 중 가장 큰 숫자(663.02 — 지하 1층 전체)를 목록에 썼기 때문에
+ * 아파트 한 채가 단지 전체 면적처럼 보였다.
+ *
+ * @returns {{
+ *   areaText: string, buildingAreaText: string, buildingAreaSqm: number|null,
+ *   landAreaText: string, landAreaSqm: number|null,
+ *   structure: string, detailText: string, areaLines: string[],
+ *   floorAreas: Array<{label: string, areaSqm: number, note: string}>,
+ * }}
  */
+export function parseAreaDetail(st) {
+  const empty = {
+    areaText: '', buildingAreaText: '', buildingAreaSqm: null,
+    landAreaText: '', landAreaSqm: null,
+    structure: '', detailText: '', areaLines: [], floorAreas: [],
+  };
+  const lines = detailLinesAfter(st);
+  if (lines.length === 0) return empty;
+  const text = lines.join(' ').replace(/\s+/g, ' ').trim();
+
+  // 제시외(대지 밖 별도 건물)는 이 물건 면적에서 뺀다.
+  const extraAt = text.search(/제시외/);
+  const extraPart = extraAt >= 0 ? text.slice(extraAt).trim() : '';
+  const main = (extraAt >= 0 ? text.slice(0, extraAt) : text).trim();
+
+  // 1) 층별 면적 — "지하1층 663.02㎡", "옥탑1층 11.76㎡(연면적제외)", "지6 1,242.75㎡", "1층 주차장 97.5㎡"
+  const floorRe = /(지하\s*\d+\s*층?|지상\s*\d+\s*층|지\s*\d+\s*층?|지\s*층|지층|옥탑\s*\d*\s*층?|\d+\s*층)\s*[^\d㎡]{0,16}?([0-9][0-9,]*(?:\.[0-9]+)?)\s*㎡(?:\s*\(([^)]*)\))?/g;
+  const floorAreas = [];
+  const spans = [];
+  let match;
+  while ((match = floorRe.exec(main)) !== null) {
+    const label = normalize(match[1]);
+    const valueText = match[2];
+    const note = match[3] ? normalize(match[3]) : '';
+    const sqm = Number(valueText.replace(/,/g, ''));
+    if (!Number.isFinite(sqm) || sqm <= 0) continue;
+    floorAreas.push({ label, areaSqm: sqm, valueText, note });
+    spans.push([match.index, match.index + match[0].length]);
+  }
+
+  // 층별 표기를 걷어 내면 구조·전유면적·토지면적만 남는다.
+  let rest = main;
+  if (spans.length > 0) {
+    let out = '';
+    let cursor = 0;
+    for (const [start, end] of spans) {
+      out += `${main.slice(cursor, start)} `;
+      cursor = end;
+    }
+    rest = (out + main.slice(cursor)).replace(/\s+/g, ' ').trim();
+  }
+
+  // 건물 구조 — 층별 표기 앞의 머리말("철근콘크리트조 경사지붕 8층" → "철근콘크리트조 경사지붕")
+  let structure = '';
+  if (spans.length > 0) {
+    const prefix = main.slice(0, spans[0][0]).split(/(?:지하|지상|지)?\s*\d+\s*층/)[0].replace(/[\s,]+$/, '').trim();
+    if (prefix && prefix.length <= 60) structure = prefix;
+  }
+
+  // 2) 남은 "형태 N㎡" — 건물이면 전유면적, 땅이면 토지면적
+  let buildingAreaSqm = null;
+  let structureBuildingSqm = null; // "철근콘크리트조 144.09㎡" 처럼 구조 이름이 붙은 전유면적
+  let plainBuildingSqm = null;
+  let structureBefore = '';
+  let isExclusive = false;
+  let landAreaSqm = null;
+  let landKindWord = '';
+  let landShareNote = '';
+  const standaloneRe = /([가-힣A-Za-z()\/·\s]{0,24}?)\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*㎡(?:\s*\(([^)]*)\))?/g;
+  let single;
+  while ((single = standaloneRe.exec(rest)) !== null) {
+    const before = normalize(single[1]);
+    const valueText = single[2];
+    const noteText = single[3] ? normalize(single[3]) : '';
+    const sqm = Number(valueText.replace(/,/g, ''));
+    if (!Number.isFinite(sqm) || sqm <= 0) continue;
+    const landWord = LAND_WORDS.find((word) => before === word || before.endsWith(` ${word}`) || before.endsWith(word));
+    const isStructure = STRUCTURE_WORDS.some((word) => before.includes(word));
+    const looksLand = landWord && !isStructure && !/[가-힣]*구조|[가-힣]*조$/.test(before);
+    if (looksLand || (floorAreas.length === 0 && !isStructure && landWord)) {
+      if (landAreaSqm === null) {
+        landKindWord = landWord;
+        // "지분 106909분의 661.16" 이면 이 물건의 지분 면적(분자)을 저장한다.
+        const share = (noteText || '').match(/지분\s*[0-9,]+\s*분의\s*([0-9,.]+)/);
+        if (share) {
+          const shareValue = Number(share[1].replace(/,/g, ''));
+          if (Number.isFinite(shareValue) && shareValue > 0) {
+            landAreaSqm = shareValue;
+            landShareNote = `지분 ${formatNumber(shareValue)}㎡`;
+          }
+        }
+        if (landAreaSqm === null) landAreaSqm = sqm;
+      }
+    } else if (isStructure) {
+      // 구조 이름이 붙은 면적을 전유면적으로 우선한다 — "부속건축물 12동 42358㎡ … 철골철근콘크리트구조 57㎡" 같은 줄에서
+      // 앞의 큰 숫자를 전유로 잘못 잡지 않게.
+      if (structureBuildingSqm === null) {
+        structureBuildingSqm = sqm;
+        structureBefore = before.trim();
+      }
+    } else if (plainBuildingSqm === null) {
+      plainBuildingSqm = sqm;
+    }
+  }
+  if (structureBuildingSqm !== null) {
+    buildingAreaSqm = structureBuildingSqm;
+    isExclusive = true;
+    if (!structure && structureBefore) structure = structureBefore;
+  } else if (plainBuildingSqm !== null) {
+    buildingAreaSqm = plainBuildingSqm;
+    isExclusive = floorAreas.length > 0;
+  }
+
+  // 전유면적 표기가 따로 없는 단독주택·통건물 — 층별 면적을 합쳐 건물 전체 면적으로 보여 준다.
+  if (buildingAreaSqm === null && floorAreas.length > 0) {
+    const counted = floorAreas.filter((f) => !/제외/.test(f.note));
+    const sum = counted.reduce((acc, f) => acc + f.areaSqm, 0);
+    if (sum > 0) buildingAreaSqm = Math.round(sum * 100) / 100;
+  }
+
+  let buildingAreaText = '';
+  if (buildingAreaSqm !== null) {
+    buildingAreaText = `${isExclusive ? '전유' : '건물'} ${formatNumber(buildingAreaSqm)}㎡`;
+  }
+  let landAreaText = '';
+  if (landAreaSqm !== null) {
+    const kind = landKindWord && landKindWord !== '대지' ? landKindWord : (landKindWord === '대지' ? '대지' : '토지');
+    landAreaText = landShareNote ? `${kind} ${landShareNote}` : `${kind} ${formatNumber(landAreaSqm)}㎡`;
+  }
+
+  // 목록에 한 줄로 쓰는 면적 — 전유면적(건물)을 먼저 보여 준다.
+  const parts = [];
+  if (buildingAreaText) parts.push(buildingAreaText);
+  if (landAreaText) parts.push(landAreaText);
+  const areaText = parts.join(' · ');
+
+  const areaLines = floorAreas.slice(0, 30).map(({ label, valueText, note }) =>
+    `${label} ${valueText}㎡${note ? `(${note})` : ''}`);
+  if (buildingAreaText) areaLines.push(buildingAreaText);
+  if (landAreaText) areaLines.push(landAreaText);
+
+  return {
+    areaText,
+    buildingAreaText,
+    buildingAreaSqm,
+    landAreaText,
+    landAreaSqm,
+    structure,
+    detailText: normalize(text),
+    areaLines: areaLines.slice(0, 34),
+    floorAreas: floorAreas.slice(0, 30),
+  };
+}
+
+/** 예전 이름 — 이제 전유면적을 돌려준다. */
 export function areaOf(st) {
-  const text = stripHtml(String(st ?? '').replace(/<br\s*\/?>/gi, ' '));
-  const matches = text.match(/[0-9]+(?:\.[0-9]+)?\s*㎡/g) ?? [];
-  if (matches.length === 0) return '';
-  const values = matches.map((m) => ({ text: m.replace(/\s+/g, ''), value: parseFloat(m) }));
-  values.sort((a, b) => b.value - a.value);
-  return values[0].text;
+  return parseAreaDetail(st).areaText;
 }
 
 /** "2026.12.22" / "20261222" / "2026-12-22" → "2026-12-22". */
@@ -292,12 +486,19 @@ export function courtDate(raw) {
   return `${y}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
 }
 
+/** "1000" → "10:00" — 시각 문자열을 사람이 읽는 모양으로. */
+export function hmText(raw) {
+  const digits = String(raw ?? '').replace(/[^0-9]/g, '');
+  if (digits.length >= 3) return `${digits.slice(0, digits.length - 2).padStart(2, '0')}:${digits.slice(-2)}`;
+  if (digits.length === 1) return `0${digits}:00`;
+  return '';
+}
+
 /** 매각 시각(1~4차) 중 첫 번째 값 — "10:00". */
 function courtTime(notice) {
   for (const key of ['fstDspslHm', 'scndDspslHm', 'thrdDspslHm', 'fothDspslHm']) {
-    const raw = String(notice?.[key] ?? '').replace(/[^0-9]/g, '');
-    if (raw.length >= 3) return `${raw.slice(0, raw.length - 2).padStart(2, '0')}:${raw.slice(-2)}`;
-    if (raw.length === 1) return `0${raw}:00`;
+    const value = hmText(notice?.[key]);
+    if (value) return value;
   }
   return '';
 }
@@ -395,15 +596,20 @@ export function onbidItem(row, movable) {
   const small = String(row.cltrUsgSclsCtgrNm ?? '');
   const middle = String(row.cltrUsgMclsCtgrNm ?? '');
   const category = movable ? 'VEHICLE' : guessCategory(name, middle, small);
-  const area = [
-    row.bldSqms ? `건물 ${row.bldSqms}㎡` : '',
-    row.landSqms ? `토지 ${row.landSqms}㎡` : '',
-  ].filter(Boolean).join(' · ');
+  const buildingSqm = Number(row.bldSqms) > 0 ? Number(row.bldSqms) : null;
+  const landSqm = Number(row.landSqms) > 0 ? Number(row.landSqms) : null;
+  const buildingAreaText = buildingSqm ? `건물 ${formatNumber(buildingSqm)}㎡` : '';
+  const landAreaText = landSqm ? `토지 ${formatNumber(landSqm)}㎡` : '';
+  const area = [buildingAreaText, landAreaText].filter(Boolean).join(' · ');
   const caseNo = String(row.cltrMngNo ?? '').trim() || String(row.onbidCltrno ?? '');
   const notes = ['온비드 공매'];
   if (row.prptDivNm) notes.push(String(row.prptDivNm));
   if (String(row.pvctTrgtYn ?? '') === 'Y') notes.push('수의계약 가능');
   if (minimum <= 0) notes.push('최저입찰가 비공개');
+  const bidMethod = [row.bidDivNm, row.bidMthodNm, row.cptnMthodNm]
+    .map((v) => String(v ?? '').trim()).filter(Boolean).join(' · ');
+  const contactOrg = [row.rqstOrgNm, row.orgNm]
+    .map((v) => String(v ?? '').trim()).filter(Boolean).join(' · ');
   return {
     id: [caseNo, row.pbctCdtnNo].filter(Boolean).join('#') || String(row.onbidCltrno ?? ''),
     category,
@@ -419,6 +625,17 @@ export function onbidItem(row, movable) {
     usageText: small || middle,
     detailUrl: onbidDetailUrl(row),
     note: notes.join(' · '),
+    // ---- v1.2.1 상세 필드 (온비드 목록 응답에 이미 있는 것들) ----
+    buildingAreaText,
+    buildingAreaSqm: buildingSqm,
+    landAreaText,
+    landAreaSqm: landSqm,
+    evictionResponsibility: String(row.evcRsbyTrgtCont ?? '').trim(),
+    demandDeadline: String(row.dtbtRqrEdtmCont ?? '').trim(),
+    bidMethod,
+    contactOrg,
+    statusText: String(row.pbctStatNm ?? '').trim(),
+    bidStartDate: onbidBidDate(row.cltrBidBgngDt),
   };
 }
 
@@ -533,7 +750,10 @@ function dedupe(items) {
 }
 
 async function collectCourt() {
-  const result = { items: [], courts: [], error: null, requests: 0, notices: 0, details: 0, detailFailures: 0 };
+  const result = {
+    items: [], courts: [], error: null, requests: 0, notices: 0, details: 0, detailFailures: 0,
+    detailRich: 0, detailBudget: args.detailLimit,
+  };
   if (args.skipCourt) {
     result.error = '법원경매 수집을 건너뛰었습니다(--skip-court).';
     return result;
@@ -605,6 +825,13 @@ async function collectOneNoticeSet(result, court, month, bidType) {
       continue;
     }
     const bidDate = bidDateOf(notice);
+    const noticeInfo = {
+      courtName: normalize(notice.cortOfcNm ?? ''),
+      courtDept: normalize(notice.courtAuctnJdbnNm ?? ''),
+      courtTel: normalize(notice.jdbnTelno ?? ''),
+      salePlace: normalize(notice.dspslPlcNm ?? ''),
+    };
+    let enrichedHere = 0;
     for (const row of rows) {
       const appraisal = toWon(row.aeeEvlAmt);
       const minimum = priceFromHtml(row.lwsDspslPrc) || toWon(row.lwsDspslPrc);
@@ -613,8 +840,14 @@ async function collectOneNoticeSet(result, court, month, bidType) {
       const usage = stripHtml(row.usgNm);
       if (!name || (appraisal <= 0 && minimum <= 0)) continue;
       const seq = Number(String(row.dspslSeq ?? '1').replace(/[^0-9]/g, '')) || 1;
-      const caseNo = String(row.csNo ?? '').trim();
-      result.items.push({
+      // 중복 사건이면 `2025타경2270<br />2026타경101000<br />(중복)` 처럼 HTML 이 섞여 온다.
+      // 따옴표로 감싸 오는 사건번호(`"2026타경62"`)도 벗긴다.
+      const caseNo = stripHtml(String(row.csNo ?? '').replace(/<br\s*\/?>/gi, ' · '))
+        .replace(/^["']+|["']+$/g, '')
+        .trim();
+      const area = parseAreaDetail(row.st);
+      const remarks = normalize(stripHtml(row.dspslRmk));
+      const item = {
         id: `court:${notice.cortOfcCd}:${caseNo}:${row.dspslSeq ?? ''}`.slice(0, 180),
         category: guessCategory(`${name} ${usage}`, '', usage),
         name,
@@ -625,21 +858,156 @@ async function collectOneNoticeSet(result, court, month, bidType) {
         minimumBidWon: minimum,
         failCount: Math.max(0, seq - 1),
         bidDate,
-        areaText: areaOf(row.st),
+        areaText: area.areaText || unitFloorAreaFallback(area, head),
         usageText: usage,
         detailUrl: courtDetailUrl(caseNo),
         note: [notice.cortOfcNm, notice.courtAuctnJdbnNm, notice.dspslPlcNm].filter(Boolean).join(' · '),
-      });
+        // ---- v1.2.1 물건 상세 ----
+        courtName: noticeInfo.courtName,
+        courtDept: noticeInfo.courtDept,
+        courtTel: noticeInfo.courtTel,
+        salePlace: noticeInfo.salePlace,
+        structure: area.structure,
+        buildingAreaText: area.buildingAreaText,
+        buildingAreaSqm: area.buildingAreaSqm,
+        landAreaText: area.landAreaText,
+        landAreaSqm: area.landAreaSqm,
+        areaLines: area.areaLines,
+        detailText: area.detailText,
+        remarks,
+      };
+      // 물건 상세(물건명세서·기일내역·배당요구종기·대지권) — 요청 예산이 남았을 때만.
+      const perNoticeLeft = args.detailPerNotice === 0 || enrichedHere < args.detailPerNotice;
+      if (result.detailBudget > 0 && perNoticeLeft) {
+        try {
+          const rich = await courtItemDetail(notice, row);
+          if (rich) {
+            Object.assign(item, rich);
+            result.detailBudget--;
+            result.detailRich++;
+            enrichedHere++;
+          }
+        } catch (error) {
+          if (error instanceof BlockedError) {
+            result.error = '법원경매정보가 이 IP를 차단했습니다(물건 상세). 1시간 뒤 다시 시도합니다.';
+            result.items.push(item);
+            return;
+          }
+          log(`물건 상세 실패 ${caseNo} ${row.dspslSeq ?? ''}: ${error.message}`);
+        }
+      }
+      result.items.push(item);
     }
     // 너무 커지면 한 번 돌 때 다 담지 않는다(다음 날 이어서 채워진다).
     if (result.items.length > 8000) return;
   }
 }
 
+/** 전유·토지 면적을 못 뽑았을 때 — 주소의 층("2층201호" → 2층)에 해당하는 층 면적을 쓴다. */
+function unitFloorAreaFallback(area, head) {
+  const floor = String(head ?? '').match(/(지하\s*\d+\s*층|지\s*\d+\s*층|\d+\s*층)\s*[A-Za-z]?\d+\s*호/);
+  if (!floor) return '';
+  const label = normalize(floor[1]);
+  const hit = (area.floorAreas ?? []).find((f) => f.label === label && !/제외/.test(f.note));
+  return hit ? `${hit.label} ${hit.valueText}㎡` : '';
+}
+
+/**
+ * 법원경매 물건 한 건의 상세(매각물건명세서 요약) — 기일내역·배당요구종기·대지권·인수권리.
+ * 응답: data.dma_result {{ csBaseInfo, dstrtDemnInfo, dspslGdsDxdyInfo, gdsDspslDxdyLst,
+ *   gdsDspslObjctLst, rgltLandLstAll, bldSdtrDtlLstAll, gdsNotSugtBldLsstAll, aeeWevlMnpntLst }}
+ */
+async function courtItemDetail(notice, row) {
+  const body = {
+    dma_srchGdsDtlSrch: {
+      csNo: row.csNo,
+      cortOfcCd: notice.cortOfcCd,
+      dspslGdsSeq: String(row.dspslSeq ?? '1'),
+      pgmId: 'PGJ15BM01',
+      srchInfo: '',
+    },
+  };
+  const { payload } = await courtRequest('/pgj/pgj15B/selectAuctnCsSrchRslt.on', body);
+  const res = payload?.data?.dma_result;
+  if (!res) return null;
+  const base = res.csBaseInfo ?? {};
+  const gds = res.dspslGdsDxdyInfo ?? {};
+  const deadline = Array.isArray(res.dstrtDemnInfo) ? res.dstrtDemnInfo[0] : null;
+  const schedule = (res.gdsDspslDxdyLst ?? []).map((s) => ({
+    dateTime: [courtDate(s.dxdyYmd), hmText(s.dxdyHm)].filter(Boolean).join(' '),
+    place: normalize(s.dxdyPlcNm ?? ''),
+    minimumBidWon: toWon(s.tsLwsDspslPrc ?? 0),
+    result: normalize(s.auctnDxdyRsltCd ?? ''),
+  }));
+
+  const objList = res.gdsDspslObjctLst ?? [];
+  const obj = objList[0] ?? {};
+  const firstInner = (value) => (Array.isArray(value?.[0]) ? value[0] : (Array.isArray(value) ? value : []));
+  const landRows = firstInner(res.rgltLandLstAll);
+  const land = landRows[0];
+  let landAreaText = '';
+  let landAreaSqm = null;
+  if (land) {
+    const landText = String(land.landArDts ?? '').trim().replace(/\s+/g, '');
+    const landTotal = Number(landText.replace(/[^0-9.]/g, ''));
+    const nm = Number(String(land.rgltRateNmrtVal ?? '').replace(/,/g, ''));
+    const dn = Number(String(land.rgltRateDnmnVal ?? '').replace(/,/g, ''));
+    if (Number.isFinite(nm) && nm > 0 && Number.isFinite(dn) && dn > 0 && landTotal > 0) {
+      landAreaSqm = Math.round((nm / dn) * landTotal * 100) / 100;
+      landAreaText = `대지권 ${formatNumber(landAreaSqm)}㎡ (${formatNumber(dn)}분의 ${formatNumber(nm)})`;
+    } else if (landText) {
+      landAreaSqm = Number.isFinite(landTotal) && landTotal > 0 ? landTotal : null;
+      landAreaText = `토지 ${landText}`;
+    }
+  }
+
+  const bldRows = firstInner(res.bldSdtrDtlLstAll);
+  const bldDetailText = bldRows
+    .map((b) => normalize(`${b.rletDvsDts ?? ''} ${b.bldSdtrDtlDts ?? ''}`))
+    .filter(Boolean)
+    .join(' / ');
+  let buildingAreaText = '';
+  const jeonyu = bldRows.find((b) => String(b.rletDvsDts ?? '').includes('전유'));
+  if (jeonyu) {
+    const m = String(jeonyu.bldSdtrDtlDts ?? '').match(/([0-9][0-9,]*(?:\.[0-9]+)?)\s*㎡/);
+    if (m) buildingAreaText = `전유 ${m[1]}㎡`;
+  }
+  const extraBuildings = firstInner(res.gdsNotSugtBldLsstAll)
+    .map((b) => normalize(Object.values(b).filter((v) => typeof v === 'string' && /[가-힣]/.test(v)).join(' ')))
+    .filter(Boolean);
+  const appraisalNote = (res.aeeWevlMnpntLst ?? [])
+    .map((a) => normalize(String(a.aeeWevlMnpntCtt ?? '').replace(/&amp;quot;/g, '"')))
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 900);
+
+  return {
+    demandDeadline: courtDate(deadline?.dstrtDemnLstprdYmd),
+    decisionDate: courtDate(gds.dspslDcsnDxdyYmd),
+    caseName: normalize(base.csNm ?? ''),
+    claimAmountWon: toWon(base.clmAmt ?? 0),
+    receiptDate: courtDate(base.csRcptYmd),
+    depositRate: Number(gds.prchDposRate ?? 0) || 0,
+    tenantNotes: normalize(gds.ndstrcRghCtt ?? ''),
+    priorRightNote: normalize(gds.tprtyRnkHypthcStngDts ?? ''),
+    gdsSpecificNote: normalize(gds.gdsSpcfcRmk ?? gds.dspslGdsRmk ?? ''),
+    schedule,
+    ...(landAreaText ? { landAreaText, landAreaSqm } : {}),
+    ...(buildingAreaText ? { buildingAreaText } : {}),
+    ...(bldDetailText ? { buildingDetailText: bldDetailText } : {}),
+    ...(extraBuildings.length ? { extraBuildings } : {}),
+    ...(appraisalNote ? { appraisalNote } : {}),
+    photoCount: Array.isArray(res.csPicLst) ? res.csPicLst.length : 0,
+  };
+}
+
 function courtDetailUrl(caseNo) {
-  const digits = String(caseNo ?? '').replace(/[^0-9]/g, '');
-  if (digits.length < 10) return null;
-  return `https://www.courtauction.go.kr/pgj/index.on?w2xPath=/pgj/ui/pgj100/PGJ151F00.xml&pgjId=151F00&csNo=${encodeURIComponent(caseNo)}`;
+  const match = String(caseNo ?? '').match(/\d{4}\s*[가-힣]{2}\s*\d+/);
+  if (!match) return null;
+  const first = match[0].replace(/\s+/g, '');
+  // "2026타경62" 처럼 일련번호가 한 자리인 사건도 있다 — 연도(4)+일련번호(1) 이상이면 링크를 만든다.
+  if (first.replace(/[^0-9]/g, '').length < 5) return null;
+  return `https://www.courtauction.go.kr/pgj/index.on?w2xPath=/pgj/ui/pgj100/PGJ151F00.xml&pgjId=151F00&csNo=${encodeURIComponent(first)}`;
 }
 
 async function collectOnbid() {
@@ -707,6 +1075,12 @@ async function main() {
   const court = await collectCourt();
   const onbid = await collectOnbid();
 
+  // 국토교통부 실거래가 — MOLIT_SERVICE_KEY 가 있을 때만. 없으면 기존 흐름 그대로.
+  const molit = await applyMolitEstimates([...court.items, ...onbid.items], { log });
+  log('실거래 시세', JSON.stringify({
+    applied: molit.applied, requests: molit.requests, skipped: molit.skipped, errors: molit.errors.length,
+  }));
+
   const courtItems = finish(court.items);
   const onbidItems = finish(onbid.items);
   const courtGroups = groupItems(courtItems.map((i) => ({ ...i, saleKind: 'COURT' })));
@@ -742,6 +1116,8 @@ async function main() {
       notices: court.notices,
       details: court.details,
       detailFailures: court.detailFailures,
+      detailRich: court.detailRich,
+      detailRequested: args.detailLimit,
     },
     onbid: {
       count: onbidItems.length,
@@ -750,6 +1126,12 @@ async function main() {
       error: onbid.error,
       pages: onbid.pages,
       total: onbid.total,
+    },
+    molit: {
+      applied: molit.applied,
+      requests: molit.requests,
+      skipped: molit.skipped,
+      errors: molit.errors.length,
     },
     files: {
       court: 'court-auctions.json',
