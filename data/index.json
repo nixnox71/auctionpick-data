@@ -1,0 +1,18 @@
+{
+ "schema": 1,
+ "generatedAt": "2026-12-18T11:13:04+09:00",
+ "court": {
+  "count": 4347,
+  "source": "법원경매정보 매각공고",
+  "error": null
+ },
+ "onbid": {
+  "count": 500,
+  "source": "온비드 공매",
+  "error": null
+ },
+ "files": {
+  "court": "court-auctions.json",
+  "onbid": "onbid-auctions.json"
+ }
+}

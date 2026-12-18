@@ -1,0 +1,75 @@
+name: 경매픽 물건 수집 (하루 1회)
+
+# 법원경매정보 매각공고와 온비드 공매를 하루 한 번, 저속으로 모아
+# data/*.json 으로 커밋하고 GitHub Pages 로 배포합니다.
+# 앱은 이 JSON 을 받아 목록을 보여 줍니다(앱이 사이트를 직접 부르지 않습니다).
+
+on:
+  schedule:
+    # 20:20 UTC = 05:20 KST — 사람이 적게 보는 시간에 돕니다.
+    - cron: '20 20 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: auctionpick-collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 저장소 받기
+        uses: actions/checkout@v4
+
+      - name: Node 준비
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 물건 수집 (저속 · 차단되면 부분 결과만 남김)
+        env:
+          ONBID_SERVICE_KEY: ${{ secrets.ONBID_SERVICE_KEY }}
+        run: |
+          MONTH=$(TZ=Asia/Seoul date +%Y%m)
+          node server/fetch-auctions.mjs \
+            --out data \
+            --months "$MONTH" \
+            --all-courts \
+            --max-notices 2 \
+            --delay 2500 \
+            --onbid-realty-pages 4 \
+            --onbid-movable-pages 1
+        continue-on-error: true
+
+      - name: 결과 커밋
+        run: |
+          git config user.name "auctionpick-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "바뀐 내용이 없습니다."
+          else
+            git commit -m "물건 수집 $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M')"
+            git push
+          fi
+
+      - name: Pages 로 배포할 파일 묶기
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: data
+
+  deploy:
+    needs: collect
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Pages 배포
+        id: deployment
+        uses: actions/deploy-pages@v4
