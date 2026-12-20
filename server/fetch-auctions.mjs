@@ -256,12 +256,46 @@ async function noticeDetail(notice) {
 
 /** 응답에 섞인 HTML 을 걷어낸다 — 최저매각가는 `<img alt="첫번째"> 364,000,000<br>` 처럼 온다. */
 export function stripHtml(text) {
-  return String(text ?? '')
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/\s+/g, ' ')
-    .trim();
+  // <br />·</br> 같은 줄바꿈 태그와 남은 태그를 공백으로 바꾸고, HTML 엔티티를 풀어 준다.
+  // `&amp;apos;` 처럼 두 번 이스케이프된 값도 풀리도록 몇 번 반복한다(v1.3.2).
+  let value = String(text ?? '')
+    .replace(/<\s*br\s*\/?\s*>/gi, ' ')
+    .replace(/<\s*\/\s*br\s*>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ');
+  for (let i = 0; i < 3; i++) {
+    const next = value
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#0*39;/g, "'")
+      .replace(/&apos;/gi, "'")
+      .replace(/&amp;/gi, '&');
+    if (next === value) break;
+    value = next;
+  }
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+/** FNV-1a 32비트 해시(36진수) — 같은 물건이면 매번 같은 값이 나온다. */
+export function shortHash(text) {
+  let hash = 2166136261;
+  const source = String(text ?? '');
+  for (let i = 0; i < source.length; i++) {
+    hash ^= source.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/**
+ * 법원경매 물건 id — 한 사건(caseNo)에 여러 필지·호실이 딸려 `dspslSeq` 가 겹친다.
+ * 같은 사건의 다른 줄이 같은 id 를 받으면 목록 열쇠·선택이 덮어써지므로, 줄마다 다른
+ * 내용(이름·주소·면적)의 해시와 순번을 붙여 겹치지 않는 id 를 만든다(v1.3.2).
+ */
+export function courtRowId(cortOfcCd, caseNo, dspslSeq, rowIndex, fingerprint) {
+  const base = `court:${cortOfcCd}:${caseNo}:${dspslSeq ?? ''}`;
+  return `${base}:${rowIndex}:${shortHash(fingerprint)}`.slice(0, 180);
 }
 
 /** "첫번째 364,000,000 입찰시간(10:00)" → 364000000. */
@@ -832,7 +866,9 @@ async function collectOneNoticeSet(result, court, month, bidType) {
       salePlace: normalize(notice.dspslPlcNm ?? ''),
     };
     let enrichedHere = 0;
+    let rowIndex = 0;
     for (const row of rows) {
+      rowIndex++;
       const appraisal = toWon(row.aeeEvlAmt);
       const minimum = priceFromHtml(row.lwsDspslPrc) || toWon(row.lwsDspslPrc);
       const head = addressHead(row.st);
@@ -848,7 +884,7 @@ async function collectOneNoticeSet(result, court, month, bidType) {
       const area = parseAreaDetail(row.st);
       const remarks = normalize(stripHtml(row.dspslRmk));
       const item = {
-        id: `court:${notice.cortOfcCd}:${caseNo}:${row.dspslSeq ?? ''}`.slice(0, 180),
+        id: courtRowId(notice.cortOfcCd, caseNo, row.dspslSeq, rowIndex, `${name}|${head}|${area.areaText}`),
         category: guessCategory(`${name} ${usage}`, '', usage),
         name,
         caseNo,

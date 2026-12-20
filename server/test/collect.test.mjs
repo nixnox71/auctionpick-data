@@ -10,6 +10,9 @@ import {
   bidDateOf,
   courtDate,
   toWon,
+  stripHtml,
+  shortHash,
+  courtRowId,
 } from '../fetch-auctions.mjs';
 
 test('상가 호실 이름은 상가로 본다 (온비드가 아파트로 분류해도)', () => {
@@ -118,6 +121,22 @@ test('금액 문자열을 원 단위 숫자로', () => {
   assert.equal(toWon(''), 0);
   assert.equal(toWon(null), 0);
   assert.equal(toWon('1,234원'), 1234);
+});
+
+test('HTML 줄바꿈 태그와 이중 이스케이프된 엔티티를 풀어 낸다 (v1.3.2)', () => {
+  assert.equal(stripHtml('2025타경1<br />2026타경2<br />(중복)'), '2025타경1 2026타경2 (중복)');
+  assert.equal(stripHtml('2025타경1</br>2026타경2</br>(중복)'), '2025타경1 2026타경2 (중복)');
+  assert.equal(stripHtml('&amp;apos;사당초등학교&amp;apos; &lt;가축분뇨&gt;'), "'사당초등학교' <가축분뇨>");
+});
+
+test('한 사건에 딸린 여러 필지·호실은 서로 다른 id 를 받는다 (v1.3.2)', () => {
+  const first = courtRowId('B000210', '2025타경1', 1, 1, '202호');
+  const second = courtRowId('B000210', '2025타경1', 1, 2, '203호');
+  assert.notEqual(first, second);
+  assert.ok(first.startsWith('court:B000210:2025타경1:1:1:'));
+  // 같은 줄이면 수집할 때마다 같은 id 가 나온다.
+  assert.equal(courtRowId('B000210', '2025타경1', 1, 1, '202호'), first);
+  assert.ok(shortHash('').length > 0);
 });
 
 // ---- v1.2.1 추가: 전유면적 추출 · 상세 필드 · 실거래가 ----

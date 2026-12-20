@@ -16,6 +16,13 @@
 - **온비드**: `evictionResponsibility`(명도책임), `demandDeadline`(배분요구종기), `bidMethod`(입찰방식), `contactOrg`, `statusText`, `bidStartDate`, `buildingAreaSqm`·`landAreaSqm`을 함께 저장합니다.
 - **국토교통부 실거래가**(선택): `MOLIT_SERVICE_KEY` 환경변수가 있으면 `server/molit.mjs`가 아파트·연립다세대·오피스텔 매매 실거래를 받아 전유면적이 비슷한(±12%) 최근 거래 평균을 `estimatedMarketWon`·`estimatedMarketNote`로 붙입니다. 키가 없으면 이 단계는 조용히 건너뜁니다.
 
+### v1.3.2 / v1.4.0 동기화 (2026-12-20)
+
+- **고유 id 충돌 해소**: 한 사건에 여러 필지·호실이 딸린 법원경매 줄은 예전에 `court:법원:사건번호:회차` id가 겹쳐 7,467줄 중 고유 id가 4,347개뿐이었습니다. 이제 `courtRowId()`가 줄마다 다른 내용(이름·주소·면적)의 해시와 순번을 붙여 겹치지 않는 id를 만듭니다(`court:…:회차:순번:해시`). `data/court-auctions.json`도 7,467줄 모두 고유 id로 맞췄습니다(나머지 필드는 그대로).
+- **HTML 정리**: `stripHtml()`이 `</br>`·`<br />`와 `&amp;apos;`·`&lt;` 같은 이중 이스케이프 엔티티를 풉니다. id 984건·감정평가 요항 61건에 남아 있던 HTML이 정리됐습니다.
+- `.github/workflows/daily-auctions.yml`을 `server/workflow/daily-auctions.yml`(MOLIT·상세 수집 옵션 포함)과 같게 맞췄습니다.
+- 테스트: `node --test server/test/collect.test.mjs` — 23개 통과.
+
 ## 왜 중간 저장소를 두나
 
 - **법원경매정보는 공식 Open API가 없습니다.** 화면이 쓰는 내부 JSON 주소를 저속으로 불러야 하는데,
