@@ -13,6 +13,10 @@ import {
   stripHtml,
   shortHash,
   courtRowId,
+  isFailedAuctionResult,
+  parseFailCount,
+  estimateFailCount,
+  courtFailCount,
 } from '../fetch-auctions.mjs';
 
 test('상가 호실 이름은 상가로 본다 (온비드가 아파트로 분류해도)', () => {
@@ -275,4 +279,53 @@ test('키가 있으면 실거래를 받아 estimatedMarketWon 을 붙인다', as
   assert.match(items[0].estimatedMarketNote, /국토부 실거래 1건 평균/);
   assert.match(urls[0], /LAWD_CD=11680/);
   assert.match(urls[0], /DEAL_YMD=202612/);
+});
+
+// ---- v1.4.1 추가: 유찰 횟수 (dspslSeq - 1 오표시 수정) ----
+
+test('기일내역의 유찰(002) 기일 수를 유찰 횟수로 센다', () => {
+  assert.equal(isFailedAuctionResult('002'), true);
+  assert.equal(isFailedAuctionResult('유찰'), true);
+  assert.equal(isFailedAuctionResult(''), false);
+  assert.equal(isFailedAuctionResult('001'), false);
+
+  const schedule = [
+    { dateTime: '2026-10-13 10:00', minimumBidWon: 143000000, result: '002' },
+    { dateTime: '2026-11-17 10:00', minimumBidWon: 114400000, result: '002' },
+    { dateTime: '2026-12-22 10:00', minimumBidWon: 91520000, result: '' },
+    { dateTime: '2026-12-29 14:00', minimumBidWon: 0, result: '' },
+  ];
+  // 공식 유찰 횟수(flbdNcnt)가 있으면 그 값을 먼저 믿는다.
+  assert.equal(parseFailCount({ flbdNcnt: '2' }, schedule), 2);
+  assert.equal(parseFailCount({ flbdNcnt: 3 }, schedule), 3);
+  assert.equal(parseFailCount({ flbdNcnt: '0' }, schedule), 0);
+  // 없으면 기일내역의 유찰 기일 수.
+  assert.equal(parseFailCount({}, schedule), 2);
+  assert.equal(parseFailCount(null, [{ result: '' }, { result: '' }]), 0);
+  // 상세 정보가 전혀 없으면 추정하지 않고 null.
+  assert.equal(parseFailCount({}, []), null);
+  assert.equal(parseFailCount(undefined, undefined), null);
+});
+
+test('기일내역이 없으면 최저가 비율로 유찰 횟수를 추정한다 (감정가 4억 7,100만 / 최저 3억 144만 → 2회)', () => {
+  // 실기기 제보 물건 — 감정가 4억 7,100만, 최저가 3억 144만(64.0%), 유찰 0회로 잘못 표시되던 사례.
+  assert.equal(estimateFailCount(471000000, 301440000, 'COURT'), 2);
+  assert.equal(estimateFailCount(300000000, 300000000, 'COURT'), 0);
+  assert.equal(estimateFailCount(300000000, 240000000, 'COURT'), 1);
+  assert.equal(estimateFailCount(10000000, 4096000, 'COURT'), 4);
+  assert.equal(estimateFailCount(256000000, 230400000, 'ONBID'), 1);
+  // 감정가·최저가가 없거나 최저가가 감정가보다 크면 추정하지 않는다.
+  assert.equal(estimateFailCount(0, 100000000, 'COURT'), null);
+  assert.equal(estimateFailCount(100000000, 0, 'COURT'), null);
+  assert.equal(estimateFailCount(100000000, 120000000, 'COURT'), null);
+});
+
+test('법원 물건 기본값은 물건일련번호가 아니라 비율 추정 + 출처 표시', () => {
+  const replayed = courtFailCount(471000000, 301440000);
+  assert.equal(replayed.failCount, 2);
+  assert.equal(replayed.failCountSource, 'estimated');
+  // 1번 물건(dspslSeq=1)이어도 신건이 아니면 0이 아니다 — dspslSeq - 1 을 쓰지 않는다.
+  const unknown = courtFailCount(0, 100000000);
+  assert.equal(unknown.failCount, 0);
+  assert.equal(unknown.failCountSource, 'unknown');
 });

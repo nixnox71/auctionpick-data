@@ -556,6 +556,63 @@ export function toWon(value) {
   return Number.isFinite(number) ? number : 0;
 }
 
+// ---- 유찰 횟수 (v1.4.1) ---------------------------------------------------
+// v1.4.0까지는 `dspslSeq - 1`(물건일련번호 - 1)을 유찰 횟수로 넣어, 1번 물건이 무조건
+// '0회(신건)'로 보였습니다. 이제 (1) 물건 상세의 공식 값 `flbdNcnt`·기일내역의 유찰(002) 횟수를
+// 먼저 쓰고, (2) 기일내역이 없는 물건은 최저가 비율로만 추정하며 `failCountSource`로 출처를 남깁니다.
+
+/** 대법원 기일내역 결과코드 — '002'가 유찰. 혹시 글자로 와도 받는다. */
+export function isFailedAuctionResult(result) {
+  const text = String(result ?? '').trim();
+  if (!text) return false;
+  return text === '002' || text.includes('유찰');
+}
+
+/**
+ * 물건 상세(매각물건명세서 요약·기일내역)에서 실제 유찰 횟수를 읽는다.
+ *   - `gds.flbdNcnt` — 대법원이 내려주는 유찰 횟수(가장 정확)
+ *   - 기일내역(`gdsDspslDxdyLst`) — 결과가 유찰(002)인 기일 수
+ * 둘 다 없으면 null(모름 — 추정하지 않는다).
+ */
+export function parseFailCount(gds, schedule) {
+  const raw = gds?.flbdNcnt;
+  if (raw !== undefined && raw !== null) {
+    const digits = String(raw).replace(/[^0-9]/g, '');
+    if (digits !== '') {
+      const n = Number(digits);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+  }
+  if (Array.isArray(schedule) && schedule.length > 0) {
+    return schedule.filter((row) => isFailedAuctionResult(row?.result)).length;
+  }
+  return null;
+}
+
+/**
+ * 기일내역이 없는 물건의 유찰 횟수 추정 — 감정가 대비 최저가 비율(로그)로 계산한다.
+ * 법원경매는 유찰마다 20%(일부 법원 30%), 온비드는 10%씩 내려간다.
+ * 감정가·최저가가 없거나 최저가가 감정가보다 크면 null. 최저가가 감정가의 95% 이상이면 0(신건).
+ */
+export function estimateFailCount(appraisalWon, minimumBidWon, saleKind = 'COURT') {
+  const appraisal = Number(appraisalWon) || 0;
+  const minimum = Number(minimumBidWon) || 0;
+  if (appraisal <= 0 || minimum <= 0 || minimum > appraisal) return null;
+  if (minimum * 100 >= appraisal * 95) return 0;
+  const rate = String(saleKind).toUpperCase() === 'ONBID' ? 0.9 : 0.8;
+  const steps = Math.round(Math.log(minimum / appraisal) / Math.log(rate));
+  return Math.max(1, steps);
+}
+
+/** 법원경매 물건의 기본(추정) 유찰 횟수 필드 — 상세를 받으면 parseFailCount 값으로 덮어쓴다. */
+export function courtFailCount(appraisalWon, minimumBidWon) {
+  const estimated = estimateFailCount(appraisalWon, minimumBidWon, 'COURT');
+  return {
+    failCount: estimated ?? 0,
+    failCountSource: estimated === null ? 'unknown' : 'estimated',
+  };
+}
+
 // ---- 온비드 ---------------------------------------------------------------
 
 const ONBID_ENDPOINTS = {
@@ -654,6 +711,7 @@ export function onbidItem(row, movable) {
     appraisalWon: appraisal,
     minimumBidWon: minimum,
     failCount: Number(row.usbdNft ?? 0) || 0,
+    failCountSource: 'actual',
     bidDate: onbidBidDate(row.cltrBidEndDt),
     areaText: area,
     usageText: small || middle,
@@ -875,7 +933,8 @@ async function collectOneNoticeSet(result, court, month, bidType) {
       const name = head || stripHtml(row.dspslRmk);
       const usage = stripHtml(row.usgNm);
       if (!name || (appraisal <= 0 && minimum <= 0)) continue;
-      const seq = Number(String(row.dspslSeq ?? '1').replace(/[^0-9]/g, '')) || 1;
+      // v1.4.1 — dspslSeq(물건일련번호)가 아니라 최저가 비율로 추정하고, 상세를 받으면 실제 값으로 바꾼다.
+      const failCountFields = courtFailCount(appraisal, minimum);
       // 중복 사건이면 `2025타경2270<br />2026타경101000<br />(중복)` 처럼 HTML 이 섞여 온다.
       // 따옴표로 감싸 오는 사건번호(`"2026타경62"`)도 벗긴다.
       const caseNo = stripHtml(String(row.csNo ?? '').replace(/<br\s*\/?>/gi, ' · '))
@@ -892,7 +951,7 @@ async function collectOneNoticeSet(result, court, month, bidType) {
         region: head.split(' ').slice(0, 2).join(' '),
         appraisalWon: appraisal,
         minimumBidWon: minimum,
-        failCount: Math.max(0, seq - 1),
+        ...failCountFields,
         bidDate,
         areaText: area.areaText || unitFloorAreaFallback(area, head),
         usageText: usage,
@@ -975,6 +1034,8 @@ async function courtItemDetail(notice, row) {
     minimumBidWon: toWon(s.tsLwsDspslPrc ?? 0),
     result: normalize(s.auctnDxdyRsltCd ?? ''),
   }));
+  // v1.4.1 — 공식 유찰 횟수(flbdNcnt) 또는 기일내역의 유찰(002) 기일 수. 모르면 아래 기본 추정값을 둔다.
+  const actualFailCount = parseFailCount(gds, schedule);
 
   const objList = res.gdsDspslObjctLst ?? [];
   const obj = objList[0] ?? {};
@@ -1028,6 +1089,7 @@ async function courtItemDetail(notice, row) {
     priorRightNote: normalize(gds.tprtyRnkHypthcStngDts ?? ''),
     gdsSpecificNote: normalize(gds.gdsSpcfcRmk ?? gds.dspslGdsRmk ?? ''),
     schedule,
+    ...(actualFailCount !== null ? { failCount: actualFailCount, failCountSource: 'actual' } : {}),
     ...(landAreaText ? { landAreaText, landAreaSqm } : {}),
     ...(buildingAreaText ? { buildingAreaText } : {}),
     ...(bldDetailText ? { buildingDetailText: bldDetailText } : {}),
