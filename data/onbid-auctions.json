@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "kind": "onbid",
-  "generatedAt": "2026-12-22T11:33:05+09:00",
+  "generatedAt": "2026-12-23T09:48:54+09:00",
   "source": "온비드 공매",
   "count": 0,
   "note": "ONBID_SERVICE_KEY 가 없어 온비드 수집을 건너뛰었습니다.",
