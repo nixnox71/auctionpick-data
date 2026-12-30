@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "generatedAt": "2026-12-29T12:10:27+09:00",
+  "generatedAt": "2026-12-30T10:28:39+09:00",
   "court": {
-    "count": 2537,
-    "groups": 1846,
+    "count": 915,
+    "groups": 724,
     "source": "법원경매정보 매각공고",
     "error": null,
-    "requests": 109,
-    "notices": 13,
-    "details": 12,
+    "requests": 81,
+    "notices": 5,
+    "details": 5,
     "detailFailures": 0,
-    "detailRich": 36,
+    "detailRich": 15,
     "detailRequested": 240
   },
   "onbid": {
